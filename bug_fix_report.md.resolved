@@ -1,0 +1,225 @@
+# GraphQL Login Error Bug Fix Report
+
+## Issue Summary
+When attempting to log in, the application received a `400 Bad Request` GraphQL error from the server:
+`"POST body missing, invalid Content-Type, or JSON object has no keys."`
+
+In the UI, this error was swallowed and reported as `Invalid email or password`.
+
+---
+
+## Root Causes Identified & Fixed
+
+### 1. Headers Spread Bug on `Headers` Object (`fetch-wrapper.ts`)
+* **Problem**: In `fetch-wrapper.ts`, the code performed a spread operation (`...headers`) on `options.headers`. However, in modern fetch clients (such as the one used by `@refinedev/nestjs-query`), `options.headers` is an instance of the standard browser `Headers` class. 
+* **Effect**: Spreading a `Headers` instance into a plain object yields an empty object `{}`. Consequently, all original headers (like `Content-Type: application/json` or payload metadata set by the GraphQL client) were wiped out, leading to the server complaining about a missing/invalid Content-Type and empty POST body.
+* **Fix**: Used the standard `Headers` constructor to initialize and modify request headers: `new Headers(options.headers)`. This correctly handles plain objects, `Headers` instances, and iterable entries.
+
+### 2. Token Capitalization Mismatch (`fetch-wrapper.ts` & `index.ts` vs `auth.ts`)
+* **Problem**: `auth.ts` saved and cleared the user's token using the lowercase key `"access_token"`. However, both `fetch-wrapper.ts` (for HTTP headers) and `index.ts` (for GraphQL WebSockets) attempted to retrieve it using `"access_Token"` (with a capital `T`).
+* **Effect**: The application sent authorization headers as `Bearer null`, preventing authenticated API actions and WebSocket connections.
+* **Fix**: Unified all occurrences to use `"access_token"`.
+
+### 3. GraphQL Error Response Key Bug (`fetch-wrapper.ts`)
+* **Problem**: The error extraction helper `getGrphQLErrorMessage` accessed `body.error` instead of `body.errors` (standard GraphQL error array).
+* **Effect**: Whenever the API responded with errors, the actual error messages were lost, resulting in `"Unknown GraphQL error"` internally and fallback UI error messages.
+* **Fix**: Updated `getGrphQLErrorMessage` to access `body.errors` and map it correctly.
+
+---
+
+## Code Diffs
+
+### `src/providers/data/fetch-wrapper.ts`
+```diff:fetch-wrapper.ts
+import { GraphQLClient } from "@refinedev/nestjs-query";
+import { GraphQLFormattedError } from "graphql";
+type Error = {
+  message: string;
+  statusCode: string | number;
+}
+
+const customFetch = async (url: string, options: RequestInit) => {
+  const accessToken = localStorage.getItem("access_Token");
+  const headers = options.headers as Record<string, string>;
+
+  return await fetch(url, {
+    ...options,
+    headers: {
+      ...headers,
+      Authorization: headers?.Authorization || `Bearer ${accessToken}`,
+      "Content-type": "application/json",
+    //   to avoid CORS preflight issues
+      "Apollo-Require-Preflight": "true", 
+    },
+  });
+};
+
+const getGrphQLErrorMessage = (body: Record<"error", GraphQLFormattedError[] | undefined>) : Error | null => {
+    if(!body){
+        return{
+            message: "Unknown error",
+            statusCode: "Internal Server Error",
+        }
+    }
+    if("errors" in body){
+        const errors = body.error;
+        const errorMessages = errors?.map((error) => error?.message).join(", ");
+        const code = errors?.[0]?.extensions?.code;
+
+        // return new Error(errorMessages || "Unknown GraphQL error");
+        return {
+            message: errorMessages || "Unknown GraphQL error",
+            statusCode: code || 500,
+        }
+
+    }
+    return null;
+}
+
+export const fetchWrapper = async (url: string, options: RequestInit) => {
+  const response = await customFetch(url, options);
+  const responseClone = response.clone();
+  const body = await responseClone.json().catch(() => null);
+  const error = getGrphQLErrorMessage(body);
+
+  if (error){
+    throw error;
+  }
+  return response;
+}
+===
+import { GraphQLClient } from "@refinedev/nestjs-query";
+import { GraphQLFormattedError } from "graphql";
+type Error = {
+  message: string;
+  statusCode: string | number;
+}
+
+const customFetch = async (url: string, options: RequestInit) => {
+  const accessToken = localStorage.getItem("access_token");
+  
+  const headers = new Headers(options.headers);
+  if (accessToken && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${accessToken}`);
+  }
+  
+  headers.set("Content-Type", "application/json");
+  headers.set("Apollo-Require-Preflight", "true");
+
+  return await fetch(url, {
+    ...options,
+    headers,
+  });
+};
+
+const getGrphQLErrorMessage = (body: any) : Error | null => {
+    if(!body){
+        return{
+            message: "Unknown error",
+            statusCode: "Internal Server Error",
+        }
+    }
+    if("errors" in body){
+        const errors = body.errors;
+        const errorMessages = errors?.map((error: any) => error?.message).join(", ");
+        const code = errors?.[0]?.extensions?.code;
+
+        // return new Error(errorMessages || "Unknown GraphQL error");
+        return {
+            message: errorMessages || "Unknown GraphQL error",
+            statusCode: code || 500,
+        }
+
+    }
+    return null;
+}
+
+export const fetchWrapper = async (url: string, options: RequestInit) => {
+  const response = await customFetch(url, options);
+  const responseClone = response.clone();
+  const body = await responseClone.json().catch(() => null);
+  const error = getGrphQLErrorMessage(body);
+
+  if (error){
+    throw error;
+  }
+  return response;
+}
+```
+
+### `src/providers/data/index.ts`
+```diff:index.ts
+import  graphqlDataProvider ,{ GraphQLClient, liveProvider as graphqlLiveProvider  } from "@refinedev/nestjs-query";
+import { fetchWrapper } from "./fetch-wrapper";
+import { createClient } from "graphql-ws";
+
+
+export const WS_URL = "wss://api.crm.refine.dev/graphql";
+export const API_BASE_URL = "https://api.crm.refine.dev";
+export const API_URL = `${API_BASE_URL}/graphql`;
+
+export const client = new GraphQLClient(API_URL, {
+  fetch: (url: string, options: RequestInit) => {
+    try {
+      return fetchWrapper(url, options);
+    } catch (error) {
+      return Promise.reject(error as Error);
+    }
+  },
+});
+
+export const wsClient =
+  typeof window !== "undefined"
+    ? createClient({
+        url: WS_URL,
+        connectionParams: () => {
+          const accessToken = localStorage.getItem("access_Token");
+          return {
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+            },
+          };
+        },
+      })
+    : undefined;
+
+export const dataProvider = graphqlDataProvider(client);
+export const liveProvider = wsClient ? graphqlLiveProvider(wsClient) : undefined;
+===
+import  graphqlDataProvider ,{ GraphQLClient, liveProvider as graphqlLiveProvider  } from "@refinedev/nestjs-query";
+import { fetchWrapper } from "./fetch-wrapper";
+import { createClient } from "graphql-ws";
+
+
+export const WS_URL = "wss://api.crm.refine.dev/graphql";
+export const API_BASE_URL = "https://api.crm.refine.dev";
+export const API_URL = `${API_BASE_URL}/graphql`;
+
+export const client = new GraphQLClient(API_URL, {
+  fetch: (url: string, options: RequestInit) => {
+    try {
+      return fetchWrapper(url, options);
+    } catch (error) {
+      return Promise.reject(error as Error);
+    }
+  },
+});
+
+export const wsClient =
+  typeof window !== "undefined"
+    ? createClient({
+        url: WS_URL,
+        connectionParams: () => {
+          const accessToken = localStorage.getItem("access_token");
+          return {
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+            },
+          };
+        },
+      })
+    : undefined;
+
+export const dataProvider = graphqlDataProvider(client);
+export const liveProvider = wsClient ? graphqlLiveProvider(wsClient) : undefined;
+```
